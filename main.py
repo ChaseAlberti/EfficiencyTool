@@ -82,9 +82,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self.save_btn = QtWidgets.QPushButton("Save CSV...")
         self.save_btn.setEnabled(False)
         self.save_btn.clicked.connect(self.save)
-        btns = QtWidgets.QHBoxLayout()
-        btns.addWidget(self.run_btn, 2)
-        btns.addWidget(self.save_btn, 1)
+        self.png_btn = QtWidgets.QPushButton("Save PNG...")
+        self.png_btn.setEnabled(False)
+        self.png_btn.clicked.connect(self.save_png)
+        self.run_btn.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Expanding)
+        btns = QtWidgets.QGridLayout()
+        btns.addWidget(self.run_btn, 0, 0, 2, 1)
+        btns.addWidget(self.save_btn, 0, 1)
+        btns.addWidget(self.png_btn, 1, 1)
+        btns.setColumnStretch(0, 2)
+        btns.setColumnStretch(1, 1)
         left.addLayout(btns)
         left.addStretch()
 
@@ -93,7 +100,8 @@ class MainWindow(QtWidgets.QMainWindow):
         left_w.setFixedWidth(360)
 
         splitter = QtWidgets.QSplitter(QtCore.Qt.Vertical)
-        splitter.addWidget(self._build_plots())
+        self.plots = self._build_plots()
+        splitter.addWidget(self.plots)
         self.table = QtWidgets.QTableWidget(0, len(CSV_HEADERS))
         self.table.setHorizontalHeaderLabels(CSV_HEADERS)
         self.table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
@@ -137,9 +145,6 @@ class MainWindow(QtWidgets.QMainWindow):
                    (("vin", 101), ("vout", 102), ("iin", 103), ("iout", 104))}
         self.shunt_in = dspin(10.0, 0.001, 100000, 3, " mΩ", 1.0)
         self.shunt_out = dspin(10.0, 0.001, 100000, 3, " mΩ", 1.0)
-        self.nplc = QtWidgets.QComboBox()
-        self.nplc.addItems(["0.2", "1", "2", "10", "20", "100"])
-        self.nplc.setCurrentText("1")
 
         grid = QtWidgets.QGridLayout(g)
         grid.addWidget(QtWidgets.QLabel("Vin"), 0, 0)
@@ -152,8 +157,6 @@ class MainWindow(QtWidgets.QMainWindow):
         grid.addWidget(QtWidgets.QLabel("Iout"), 3, 0)
         grid.addWidget(self.ch["iout"], 3, 1)
         grid.addWidget(self.shunt_out, 3, 2)
-        grid.addWidget(QtWidgets.QLabel("NPLC"), 4, 0)
-        grid.addWidget(self.nplc, 4, 1)
         return g
 
     def _build_range_group(self):
@@ -214,7 +217,7 @@ class MainWindow(QtWidgets.QMainWindow):
         }
         return dict(daq_address=self.daq_addr.currentText().strip(),
                     eload_address=self.eload_addr.currentText().strip(),
-                    channels=channels, nplc=float(self.nplc.currentText()), simulate=self.simulate.isChecked())
+                    channels=channels, simulate=self.simulate.isChecked())
 
     def _update_preview(self):
         try:
@@ -236,6 +239,7 @@ class MainWindow(QtWidgets.QMainWindow):
         for g in self.findChildren(QtWidgets.QGroupBox):
             g.setEnabled(not running)
         self.save_btn.setEnabled(not running and bool(self.points))
+        self.png_btn.setEnabled(not running and bool(self.points))
 
     def refresh_resources(self):
         if self.simulate.isChecked():
@@ -319,14 +323,27 @@ class MainWindow(QtWidgets.QMainWindow):
         self.settings.setValue("last_csv", path)
         self.statusBar().showMessage(f"Saved {len(self.points)} points to {path}")
 
+    def save_png(self):
+        """Save the efficiency and power-loss plots together as one PNG image."""
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Save plots", self.settings.value("last_png", "efficiency.png"), "PNG image (*.png)")
+        if not path:
+            return
+        if not path.lower().endswith(".png"):
+            path += ".png"
+        if not self.plots.grab().save(path, "PNG"):
+            QtWidgets.QMessageBox.critical(self, "Save failed", f"Could not write {path}")
+            return
+        self.settings.setValue("last_png", path)
+        self.statusBar().showMessage(f"Saved plots to {path}")
+
     # ----- Persistence ----------------------------------------------------
     def _persisted(self):
         spins = {"start": self.start, "stop": self.stop, "points": self.npoints,
                  "settle": self.settle,
                  "shunt_in": self.shunt_in, "shunt_out": self.shunt_out,
                  **{f"ch_{n}": w for n, w in self.ch.items()}}
-        combos = {"daq_addr": self.daq_addr, "eload_addr": self.eload_addr,
-                  "nplc": self.nplc}
+        combos = {"daq_addr": self.daq_addr, "eload_addr": self.eload_addr}
         indexed = {"spacing": self.spacing}
         return spins, combos, indexed
 

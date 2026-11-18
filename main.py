@@ -142,9 +142,6 @@ class MainWindow(QtWidgets.QMainWindow):
                    (("vin", 101), ("vout", 102), ("iin", 103), ("iout", 104))}
         self.shunt_in = dspin(10.0, 0.001, 100000, 3, " mΩ", 1.0)
         self.shunt_out = dspin(10.0, 0.001, 100000, 3, " mΩ", 1.0)
-        self.shunt_range = QtWidgets.QComboBox()
-        self.shunt_range.addItems(["0.1", "1", "AUTO"])
-        self.shunt_range.setToolTip("DCV range on the shunt channels (V)")
         self.iout_src = QtWidgets.QComboBox()
         self.iout_src.addItem("DAQ shunt", "daq")
         self.iout_src.addItem("Eload readback", "eload")
@@ -166,10 +163,8 @@ class MainWindow(QtWidgets.QMainWindow):
         grid.addWidget(self.shunt_out, 3, 2)
         grid.addWidget(QtWidgets.QLabel("Iout from"), 4, 0)
         grid.addWidget(self.iout_src, 4, 1, 1, 2)
-        grid.addWidget(QtWidgets.QLabel("Shunt range"), 5, 0)
-        grid.addWidget(self.shunt_range, 5, 1)
-        grid.addWidget(QtWidgets.QLabel("NPLC"), 6, 0)
-        grid.addWidget(self.nplc, 6, 1)
+        grid.addWidget(QtWidgets.QLabel("NPLC"), 5, 0)
+        grid.addWidget(self.nplc, 5, 1)
         return g
 
     def _build_range_group(self):
@@ -230,14 +225,13 @@ class MainWindow(QtWidgets.QMainWindow):
             iout_source=self.iout_src.currentData())
 
     def _bench_kwargs(self) -> dict:
-        rng = self.shunt_range.currentText()
         channels = {
             "vin": DaqChannel(self.ch["vin"].value()),
             "vout": DaqChannel(self.ch["vout"].value()),
-            "iin": DaqChannel(self.ch["iin"].value(), 1000.0 / self.shunt_in.value(), rng),
+            "iin": DaqChannel(self.ch["iin"].value(), 1000.0 / self.shunt_in.value()),
         }
         if self.iout_src.currentData() == "daq":
-            channels["iout"] = DaqChannel(self.ch["iout"].value(), 1000.0 / self.shunt_out.value(), rng)
+            channels["iout"] = DaqChannel(self.ch["iout"].value(), 1000.0 / self.shunt_out.value())
         return dict(daq_address=self.daq_addr.currentText().strip(),
                     eload_address=self.eload_addr.currentText().strip(),
                     channels=channels, eload_channel=self.eload_chan.value() or None,
@@ -360,7 +354,7 @@ class MainWindow(QtWidgets.QMainWindow):
                  "eload_chan": self.eload_chan,
                  **{f"ch_{n}": w for n, w in self.ch.items()}}
         combos = {"daq_addr": self.daq_addr, "eload_addr": self.eload_addr,
-                  "nplc": self.nplc, "shunt_range": self.shunt_range}
+                  "nplc": self.nplc}
         indexed = {"spacing": self.spacing, "iout_src": self.iout_src}
         return spins, combos, indexed
 

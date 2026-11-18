@@ -111,7 +111,6 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self._load_settings()
         self._update_preview()
-        self._update_iout_source()
         self.refresh_resources()
 
     # ----- UI construction ------------------------------------------------
@@ -119,16 +118,12 @@ class MainWindow(QtWidgets.QMainWindow):
         g = QtWidgets.QGroupBox("Instruments")
         self.daq_addr = QtWidgets.QComboBox(editable=True)
         self.eload_addr = QtWidgets.QComboBox(editable=True)
-        self.eload_chan = ispin(0, 0, 16)
-        self.eload_chan.setSpecialValueText("none")
-        self.eload_chan.setToolTip("Eload channel for multi-channel mainframes (none = single channel)")
         self.simulate = QtWidgets.QCheckBox("Simulate (no hardware)")
         refresh = QtWidgets.QPushButton("Refresh")
         refresh.clicked.connect(self.refresh_resources)
         f = QtWidgets.QFormLayout(g)
         f.addRow("DAQ", self.daq_addr)
         f.addRow("Eload", self.eload_addr)
-        f.addRow("Eload channel", self.eload_chan)
         row = QtWidgets.QHBoxLayout()
         row.addWidget(self.simulate)
         row.addStretch()
@@ -142,10 +137,6 @@ class MainWindow(QtWidgets.QMainWindow):
                    (("vin", 101), ("vout", 102), ("iin", 103), ("iout", 104))}
         self.shunt_in = dspin(10.0, 0.001, 100000, 3, " mΩ", 1.0)
         self.shunt_out = dspin(10.0, 0.001, 100000, 3, " mΩ", 1.0)
-        self.iout_src = QtWidgets.QComboBox()
-        self.iout_src.addItem("DAQ shunt", "daq")
-        self.iout_src.addItem("Eload readback", "eload")
-        self.iout_src.currentIndexChanged.connect(self._update_iout_source)
         self.nplc = QtWidgets.QComboBox()
         self.nplc.addItems(["0.2", "1", "2", "10", "20", "100"])
         self.nplc.setCurrentText("1")
@@ -161,10 +152,8 @@ class MainWindow(QtWidgets.QMainWindow):
         grid.addWidget(QtWidgets.QLabel("Iout"), 3, 0)
         grid.addWidget(self.ch["iout"], 3, 1)
         grid.addWidget(self.shunt_out, 3, 2)
-        grid.addWidget(QtWidgets.QLabel("Iout from"), 4, 0)
-        grid.addWidget(self.iout_src, 4, 1, 1, 2)
-        grid.addWidget(QtWidgets.QLabel("NPLC"), 5, 0)
-        grid.addWidget(self.nplc, 5, 1)
+        grid.addWidget(QtWidgets.QLabel("NPLC"), 4, 0)
+        grid.addWidget(self.nplc, 4, 1)
         return g
 
     def _build_range_group(self):
@@ -176,14 +165,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.spacing.addItem("Linear", "linear")
         self.spacing.addItem("Log", "log")
         self.settle = dspin(0.5, 0, 600, 2, " s", 0.1)
-        self.averages = ispin(3, 1, 1000)
-        self.vout_min = dspin(0.0, 0, 1000, 3, " V", 0.1)
-        self.vout_min.setSpecialValueText("off")
-        self.vout_min.setToolTip("Abort the sweep if Vout drops below this (DUT in current limit / UVLO)")
         self.preview = QtWidgets.QLabel()
         self.preview.setWordWrap(True)
         self.preview.setStyleSheet("color: gray")
-        for w in (self.start, self.stop, self.npoints, self.settle, self.averages):
+        for w in (self.start, self.stop, self.npoints, self.settle):
             w.valueChanged.connect(self._update_preview)
         self.spacing.currentIndexChanged.connect(self._update_preview)
 
@@ -193,8 +178,6 @@ class MainWindow(QtWidgets.QMainWindow):
         f.addRow("Points", self.npoints)
         f.addRow("Spacing", self.spacing)
         f.addRow("Settle time", self.settle)
-        f.addRow("Averages", self.averages)
-        f.addRow("Vout min", self.vout_min)
         f.addRow(self.preview)
         return g
 
@@ -220,22 +203,18 @@ class MainWindow(QtWidgets.QMainWindow):
     def _sweep_config(self) -> SweepConfig:
         return SweepConfig(
             start=self.start.value(), stop=self.stop.value(), points=self.npoints.value(),
-            spacing=self.spacing.currentData(), settle_s=self.settle.value(),
-            averages=self.averages.value(), vout_min=self.vout_min.value(),
-            iout_source=self.iout_src.currentData())
+            spacing=self.spacing.currentData(), settle_s=self.settle.value())
 
     def _bench_kwargs(self) -> dict:
         channels = {
             "vin": DaqChannel(self.ch["vin"].value()),
             "vout": DaqChannel(self.ch["vout"].value()),
             "iin": DaqChannel(self.ch["iin"].value(), 1000.0 / self.shunt_in.value()),
+            "iout": DaqChannel(self.ch["iout"].value(), 1000.0 / self.shunt_out.value()),
         }
-        if self.iout_src.currentData() == "daq":
-            channels["iout"] = DaqChannel(self.ch["iout"].value(), 1000.0 / self.shunt_out.value())
         return dict(daq_address=self.daq_addr.currentText().strip(),
                     eload_address=self.eload_addr.currentText().strip(),
-                    channels=channels, eload_channel=self.eload_chan.value() or None,
-                    nplc=float(self.nplc.currentText()), simulate=self.simulate.isChecked())
+                    channels=channels, nplc=float(self.nplc.currentText()), simulate=self.simulate.isChecked())
 
     def _update_preview(self):
         try:
@@ -249,13 +228,8 @@ class MainWindow(QtWidgets.QMainWindow):
             step = f"ratio {sp[1] / sp[0]:.4g}x"
         else:
             step = "single point"
-        est = len(sp) * (self.settle.value() + 0.1 * self.averages.value())
+        est = len(sp) * (self.settle.value() + 0.1)
         self.preview.setText(f"{len(sp)} points, {step}, ~{est:.0f} s")
-
-    def _update_iout_source(self):
-        daq = self.iout_src.currentData() == "daq"
-        self.ch["iout"].setEnabled(daq)
-        self.shunt_out.setEnabled(daq)
 
     def _set_running(self, running: bool):
         self.run_btn.setText("Stop" if running else "Start sweep")
@@ -305,8 +279,7 @@ class MainWindow(QtWidgets.QMainWindow):
             "DAQ": "SIMULATED" if kwargs["simulate"] else kwargs["daq_address"],
             "Eload": "SIMULATED" if kwargs["simulate"] else kwargs["eload_address"],
             "Load range": f"{cfg.start} A to {cfg.stop} A, {cfg.points} pts, {cfg.spacing}",
-            "Settle / averages": f"{cfg.settle_s} s / {cfg.averages}",
-            "Iout source": cfg.iout_source,
+            "Settle": f"{cfg.settle_s} s",
             "Shunts (mOhm)": f"in {self.shunt_in.value()}, out {self.shunt_out.value()}",
         }
 
@@ -349,13 +322,12 @@ class MainWindow(QtWidgets.QMainWindow):
     # ----- Persistence ----------------------------------------------------
     def _persisted(self):
         spins = {"start": self.start, "stop": self.stop, "points": self.npoints,
-                 "settle": self.settle, "averages": self.averages, "vout_min": self.vout_min,
+                 "settle": self.settle,
                  "shunt_in": self.shunt_in, "shunt_out": self.shunt_out,
-                 "eload_chan": self.eload_chan,
                  **{f"ch_{n}": w for n, w in self.ch.items()}}
         combos = {"daq_addr": self.daq_addr, "eload_addr": self.eload_addr,
                   "nplc": self.nplc}
-        indexed = {"spacing": self.spacing, "iout_src": self.iout_src}
+        indexed = {"spacing": self.spacing}
         return spins, combos, indexed
 
     def _save_settings(self):

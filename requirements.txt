@@ -1,0 +1,5 @@
+pyside6
+pyqtgraph
+pyvisa
+numpy
+# pyvisa-py   # only needed if no vendor VISA (Keysight IO Libraries / NI-VISA) is installed

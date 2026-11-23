@@ -3,18 +3,28 @@ Efficiency measurement GUI (PySide6 + pyqtgraph).
 
 Controls the eload load range (start/stop/points, linear or log spacing),
 reads Vin/Iin/Vout/Iout from the DAQ, and plots efficiency and loss live.
+Optionally records DUT temperature from a K-type thermocouple on a DAQ channel.
+Every sweep is saved to the run history (runs/ folder), where previous runs
+can be viewed again, renamed or deleted.
 Tick "Simulate" to try it without hardware.
 
     pip install -r requirements.txt
     python main.py
 """
+import math
+import re
+import subprocess
 import sys
+from datetime import datetime
+from pathlib import Path
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 import pyqtgraph as pg
 
+from history import Run, RunStore
 from instruments import Bench, DaqChannel, list_resources
-from measure import CSV_HEADERS, Point, SweepAborted, SweepConfig, run_sweep, save_csv
+from measure import (CSV_HEADERS, Point, SweepAborted, SweepConfig, has_temperature,
+                     run_sweep, save_csv)
 
 
 class SweepWorker(QtCore.QThread):
@@ -25,6 +35,7 @@ class SweepWorker(QtCore.QThread):
     def __init__(self, bench_kwargs: dict, cfg: SweepConfig):
         super().__init__()
         self.bench_kwargs, self.cfg = bench_kwargs, cfg
+        self.outcome = ""
         self._abort = False
 
     def abort(self):
@@ -37,12 +48,16 @@ class SweepWorker(QtCore.QThread):
                 self.status.emit(f"DAQ: {bench.daq.idn}   |   Eload: {bench.eload.idn}")
                 run_sweep(bench.daq, bench.eload, self.cfg,
                           on_point=self.point.emit, should_abort=lambda: self._abort)
+            self.outcome = "Complete"
             self.status.emit("Sweep complete")
         except SweepAborted as exc:
+            self.outcome = "Stopped"
             self.status.emit(f"Sweep stopped: {exc}")
         except Exception as exc:
+            msg = f"{type(exc).__name__}: {exc}"
+            self.outcome = f"Error: {msg}"
             self.status.emit("Error")
-            self.failed.emit(f"{type(exc).__name__}: {exc}")
+            self.failed.emit(msg)
 
 
 def dspin(value, lo, hi, decimals=3, suffix="", step=0.1):
@@ -67,9 +82,14 @@ class MainWindow(QtWidgets.QMainWindow):
         super().__init__()
         self.setWindowTitle("Efficiency Measurement")
         self.settings = QtCore.QSettings("EfficiencyBench", "Efficiency")
+        self.store = RunStore()
         self.worker: SweepWorker | None = None
-        self.points: list[Point] = []
-        self.meta: dict[str, str] = {}
+        self._busy = False                 # True from Start until the sweep has finished
+        self.points: list[Point] = []      # points currently on screen
+        self.meta: dict[str, str] = {}     # setup details of the live sweep
+        self.live_name = ""                # name of the sweep in progress
+        self.current_run: Run | None = None
+        self._runs: dict[str, Run] = {}
 
         left = QtWidgets.QVBoxLayout()
         left.addWidget(self._build_instrument_group())
@@ -93,7 +113,7 @@ class MainWindow(QtWidgets.QMainWindow):
         btns.setColumnStretch(0, 2)
         btns.setColumnStretch(1, 1)
         left.addLayout(btns)
-        left.addStretch()
+        left.addWidget(self._build_history_group(), 1)
 
         left_w = QtWidgets.QWidget()
         left_w.setLayout(left)
@@ -117,8 +137,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setCentralWidget(central)
         self.statusBar().showMessage("Ready")
 
+        self._show_temp(False)
         self._load_settings()
         self._update_preview()
+        self.refresh_history()
         self.refresh_resources()
 
     # ----- UI construction ------------------------------------------------
@@ -157,10 +179,23 @@ class MainWindow(QtWidgets.QMainWindow):
         grid.addWidget(QtWidgets.QLabel("Iout"), 3, 0)
         grid.addWidget(self.ch["iout"], 3, 1)
         grid.addWidget(self.shunt_out, 3, 2)
+
+        self.temp_enable = QtWidgets.QCheckBox("Temp")
+        self.temp_enable.setToolTip("Record and plot temperature from a K-type thermocouple on a DAQ channel")
+        self.temp_ch = ispin(105, 101, 399)
+        self.temp_enable.toggled.connect(self.temp_ch.setEnabled)
+        self.temp_ch.setEnabled(False)
+        tc_label = QtWidgets.QLabel("K-type thermocouple")
+        tc_label.setStyleSheet("color: gray")
+        grid.addWidget(self.temp_enable, 4, 0)
+        grid.addWidget(self.temp_ch, 4, 1)
+        grid.addWidget(tc_label, 4, 2)
         return g
 
     def _build_range_group(self):
         g = QtWidgets.QGroupBox("Load range")
+        self.run_name = QtWidgets.QLineEdit()
+        self.run_name.setPlaceholderText("Optional, defaults to date and time")
         self.start = dspin(0.05, 0, 1000, 4, " A", 0.1)
         self.stop = dspin(5.0, 0, 1000, 4, " A", 0.1)
         self.npoints = ispin(21, 1, 10000)
@@ -176,6 +211,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.spacing.currentIndexChanged.connect(self._update_preview)
 
         f = QtWidgets.QFormLayout(g)
+        f.addRow("Run name", self.run_name)
         f.addRow("Start", self.start)
         f.addRow("Stop", self.stop)
         f.addRow("Points", self.npoints)
@@ -183,6 +219,32 @@ class MainWindow(QtWidgets.QMainWindow):
         f.addRow("Settle time", self.settle)
         f.addRow(self.preview)
         return g
+
+    def _build_history_group(self):
+        self.history_group = QtWidgets.QGroupBox("Run history")
+        self.history = QtWidgets.QListWidget()
+        self.history.setAlternatingRowColors(True)
+        self.history.setToolTip("Click a run to view it. Double-click to rename.")
+        self.history.currentItemChanged.connect(self._on_history_selected)
+        self.history.itemDoubleClicked.connect(lambda _: self.rename_run())
+        QtGui.QShortcut(QtGui.QKeySequence.Delete, self.history, self.delete_run,
+                        context=QtCore.Qt.WidgetShortcut)
+        self.rename_btn = QtWidgets.QPushButton("Rename...")
+        self.rename_btn.clicked.connect(self.rename_run)
+        self.delete_btn = QtWidgets.QPushButton("Delete")
+        self.delete_btn.clicked.connect(self.delete_run)
+        self.folder_btn = QtWidgets.QPushButton("Open folder")
+        self.folder_btn.setToolTip("Open the run history folder in File Explorer")
+        self.folder_btn.clicked.connect(self.open_history_folder)
+
+        v = QtWidgets.QVBoxLayout(self.history_group)
+        v.addWidget(self.history)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self.rename_btn)
+        row.addWidget(self.delete_btn)
+        row.addWidget(self.folder_btn)
+        v.addLayout(row)
+        return self.history_group
 
     def _build_plots(self):
         pg.setConfigOptions(antialias=True)
@@ -200,7 +262,29 @@ class MainWindow(QtWidgets.QMainWindow):
         self.loss_plot.setXLink(self.eff_plot)
         self.loss_curve = self.loss_plot.plot(pen=pg.mkPen("#d62728", width=2), symbol="o",
                                               symbolSize=6, symbolBrush="#d62728")
+        # Temperature plot: only added to the layout when the data has temperature.
+        self.temp_plot = pg.PlotItem()
+        self.temp_plot.setLabel("left", "Temperature", "°C")
+        self.temp_plot.setLabel("bottom", "Output current", "A")
+        self.temp_plot.showGrid(x=True, y=True, alpha=0.3)
+        self.temp_plot.setXLink(self.eff_plot)
+        self.temp_curve = self.temp_plot.plot(pen=pg.mkPen("#2ca02c", width=2), symbol="o",
+                                              symbolSize=6, symbolBrush="#2ca02c")
+        self._temp_shown = False
         return w
+
+    def _show_temp(self, visible: bool):
+        """Add or remove the temperature plot and table column."""
+        self.table.setColumnHidden(len(CSV_HEADERS) - 1, not visible)
+        if visible == self._temp_shown:
+            return
+        if visible:
+            self.plots.addItem(self.temp_plot, row=2, col=0)
+        else:
+            self.plots.removeItem(self.temp_plot)
+        # Only the bottom plot carries the "Output current" axis label.
+        self.loss_plot.getAxis("bottom").showLabel(not visible)
+        self._temp_shown = visible
 
     # ----- Helpers --------------------------------------------------------
     def _sweep_config(self) -> SweepConfig:
@@ -215,6 +299,8 @@ class MainWindow(QtWidgets.QMainWindow):
             "iin": DaqChannel(self.ch["iin"].value(), 1000.0 / self.shunt_in.value()),
             "iout": DaqChannel(self.ch["iout"].value(), 1000.0 / self.shunt_out.value()),
         }
+        if self.temp_enable.isChecked():
+            channels["temp"] = DaqChannel(self.temp_ch.value(), tc_type="K")
         return dict(daq_address=self.daq_addr.currentText().strip(),
                     eload_address=self.eload_addr.currentText().strip(),
                     channels=channels, simulate=self.simulate.isChecked())
@@ -234,12 +320,85 @@ class MainWindow(QtWidgets.QMainWindow):
         est = len(sp) * (self.settle.value() + 0.1)
         self.preview.setText(f"{len(sp)} points, {step}, ~{est:.0f} s")
 
+    def _running(self) -> bool:
+        return self._busy
+
     def _set_running(self, running: bool):
+        self._busy = running
         self.run_btn.setText("Stop" if running else "Start sweep")
         for g in self.findChildren(QtWidgets.QGroupBox):
             g.setEnabled(not running)
-        self.save_btn.setEnabled(not running and bool(self.points))
-        self.png_btn.setEnabled(not running and bool(self.points))
+        self._update_buttons()
+
+    def _update_buttons(self):
+        idle = not self._running()
+        self.save_btn.setEnabled(idle and bool(self.points))
+        self.png_btn.setEnabled(idle and bool(self.points))
+        selected = self.history.currentItem() is not None
+        self.rename_btn.setEnabled(idle and selected)
+        self.delete_btn.setEnabled(idle and selected)
+
+    def _append_row(self, p: Point):
+        row = self.table.rowCount()
+        self.table.insertRow(row)
+        values = (p.iset, p.vin, p.iin, p.vout, p.iout, p.pin, p.pout, p.loss, p.eff, p.temp)
+        for col, v in enumerate(values):
+            text = "" if math.isnan(v) else f"{v:.5g}"
+            self.table.setItem(row, col, QtWidgets.QTableWidgetItem(text))
+
+    def _plot_points(self):
+        xs = [q.iout for q in self.points]
+        self.eff_curve.setData(xs, [q.eff for q in self.points])
+        self.loss_curve.setData(xs, [q.loss for q in self.points])
+        # Skip points where the thermocouple read open.
+        t = [(q.iout, q.temp) for q in self.points if not math.isnan(q.temp)]
+        self.temp_curve.setData([a for a, _ in t], [b for _, b in t])
+
+    def _set_title(self, title: str | None):
+        if title:
+            self.eff_plot.setTitle(title, color="#333", size="11pt")
+        else:
+            self.eff_plot.setTitle(None)
+
+    def _clear_display(self):
+        self.current_run = None
+        self.points = []
+        self.table.setRowCount(0)
+        self._plot_points()
+        self._show_temp(False)
+        self._set_title(None)
+        self._update_buttons()
+
+    def _show_run(self, run: Run):
+        self.current_run = run
+        self.points = list(run.points)
+        self.table.setRowCount(0)
+        for p in self.points:
+            self._append_row(p)
+        self.table.scrollToTop()
+        self._plot_points()
+        self._show_temp(has_temperature(self.points))
+        for plot in (self.eff_plot, self.loss_plot, self.temp_plot):
+            plot.enableAutoRange()
+        self._set_title(run.name)
+        self._update_buttons()
+        self.statusBar().showMessage(
+            f"Showing \"{run.name}\" from {run.created_dt:%Y-%m-%d %H:%M} ({run.status})")
+
+    def _display_name(self) -> str:
+        return self.current_run.name if self.current_run else self.live_name
+
+    def _export_meta(self) -> dict[str, str]:
+        r = self.current_run
+        if r is None:
+            return {"Run": self.live_name, **self.meta}
+        return {"Run": r.name, "Date": r.created.replace("T", " "), "Status": r.status, **r.meta}
+
+    def _suggest_path(self, settings_key: str, ext: str) -> str:
+        last = self.settings.value(settings_key, "")
+        folder = Path(last).parent if last else Path.cwd()
+        stem = re.sub(r'[\\/:*?"<>|]+', "_", self._display_name()).strip() or "efficiency"
+        return str(folder / f"{stem}.{ext}")
 
     def refresh_resources(self):
         if self.simulate.isChecked():
@@ -256,9 +415,90 @@ class MainWindow(QtWidgets.QMainWindow):
             combo.setCurrentText(current)
         self.statusBar().showMessage(f"Found {len(resources)} VISA resource(s)")
 
+    # ----- Run history ----------------------------------------------------
+    def refresh_history(self, select_id: str | None = None):
+        """Reload the list from disk. Selecting here does not redraw the plots."""
+        self._runs = {r.id: r for r in self.store.list()}
+        self.history.blockSignals(True)
+        self.history.clear()
+        for r in self._runs.values():
+            short = r.status.split(":")[0]
+            item = QtWidgets.QListWidgetItem(
+                f"{r.name}\n    {r.created_dt:%Y-%m-%d %H:%M}  ·  {len(r.points)} pts  ·  {short}")
+            item.setData(QtCore.Qt.UserRole, r.id)
+            item.setToolTip("\n".join([f"Status: {r.status}"] + [f"{k}: {v}" for k, v in r.meta.items()]))
+            self.history.addItem(item)
+            if r.id == select_id:
+                self.history.setCurrentItem(item)
+        self.history.blockSignals(False)
+        self.history_group.setTitle(f"Run history ({len(self._runs)})")
+        self._update_buttons()
+
+    def _selected_run(self) -> Run | None:
+        item = self.history.currentItem()
+        return self._runs.get(item.data(QtCore.Qt.UserRole)) if item else None
+
+    def _on_history_selected(self, current, _previous):
+        run = self._selected_run()
+        if run is not None:
+            self._show_run(run)
+        self._update_buttons()
+
+    def rename_run(self):
+        run = self._selected_run()
+        if run is None or self._running():
+            return
+        name, ok = QtWidgets.QInputDialog.getText(self, "Rename run", "Run name:", text=run.name)
+        name = name.strip()
+        if not ok or not name or name == run.name:
+            return
+        try:
+            run = self.store.rename(run.id, name)
+        except (OSError, ValueError) as exc:
+            QtWidgets.QMessageBox.critical(self, "Rename failed", str(exc))
+            return
+        if self.current_run and self.current_run.id == run.id:
+            self.current_run = run
+            self._set_title(run.name)
+        self.refresh_history(select_id=run.id)
+        self.statusBar().showMessage(f"Renamed run to \"{run.name}\"")
+
+    def delete_run(self):
+        run = self._selected_run()
+        if run is None or self._running():
+            return
+        answer = QtWidgets.QMessageBox.question(
+            self, "Delete run",
+            f"Delete \"{run.name}\" ({len(run.points)} points, {run.created_dt:%Y-%m-%d %H:%M})?\n\n"
+            "This permanently removes it from the run history.",
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No, QtWidgets.QMessageBox.No)
+        if answer != QtWidgets.QMessageBox.Yes:
+            return
+        try:
+            self.store.delete(run.id)
+        except OSError as exc:
+            QtWidgets.QMessageBox.critical(self, "Delete failed", str(exc))
+            return
+        if self.current_run and self.current_run.id == run.id:
+            self._clear_display()
+        self.refresh_history()
+        self.statusBar().showMessage(f"Deleted \"{run.name}\"")
+
+    def open_history_folder(self):
+        """Open the runs folder in File Explorer, highlighting the selected run's file."""
+        folder = self.store.folder
+        folder.mkdir(parents=True, exist_ok=True)
+        run = self._selected_run()
+        if sys.platform == "win32" and run is not None and self.store.path(run.id).exists():
+            subprocess.Popen(f'explorer /select,"{self.store.path(run.id)}"')
+        elif not QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(folder))):
+            QtWidgets.QMessageBox.warning(self, "Open folder", f"Could not open {folder}")
+            return
+        self.statusBar().showMessage(f"Run history folder: {folder}")
+
     # ----- Actions --------------------------------------------------------
     def toggle_sweep(self):
-        if self.worker and self.worker.isRunning():
+        if self._running():
             self.worker.abort()
             self.run_btn.setEnabled(False)
             self.statusBar().showMessage("Stopping...")
@@ -273,12 +513,21 @@ class MainWindow(QtWidgets.QMainWindow):
         if not kwargs["simulate"] and not (kwargs["daq_address"] and kwargs["eload_address"]):
             QtWidgets.QMessageBox.warning(self, "Instruments", "Enter DAQ and eload VISA addresses.")
             return
+        used = [c.channel for c in kwargs["channels"].values()]
+        if len(set(used)) != len(used):
+            QtWidgets.QMessageBox.warning(self, "DAQ channels", "Each DAQ channel number must be different.")
+            return
         self._save_settings()
 
-        self.points.clear()
-        self.table.setRowCount(0)
-        self.eff_curve.setData([], [])
-        self.loss_curve.setData([], [])
+        self.live_name = self.run_name.text().strip() or f"Run {datetime.now():%Y-%m-%d %H:%M:%S}"
+        self.history.blockSignals(True)
+        self.history.setCurrentItem(None)
+        self.history.blockSignals(False)
+        self._clear_display()
+        self._show_temp("temp" in kwargs["channels"])
+        self._set_title(self.live_name)
+        for plot in (self.eff_plot, self.loss_plot, self.temp_plot):
+            plot.enableAutoRange()
         self.meta = {
             "DAQ": "SIMULATED" if kwargs["simulate"] else kwargs["daq_address"],
             "Eload": "SIMULATED" if kwargs["simulate"] else kwargs["eload_address"],
@@ -286,6 +535,8 @@ class MainWindow(QtWidgets.QMainWindow):
             "Settle": f"{cfg.settle_s} s",
             "Shunts (mOhm)": f"in {self.shunt_in.value()}, out {self.shunt_out.value()}",
         }
+        if "temp" in kwargs["channels"]:
+            self.meta["Temperature"] = f"K-type thermocouple, ch {self.temp_ch.value()}"
 
         self.worker = SweepWorker(kwargs, cfg)
         self.worker.status.connect(self.statusBar().showMessage)
@@ -297,26 +548,33 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def on_point(self, p: Point):
         self.points.append(p)
-        xs = [q.iout for q in self.points]
-        self.eff_curve.setData(xs, [q.eff for q in self.points])
-        self.loss_curve.setData(xs, [q.loss for q in self.points])
-        row = self.table.rowCount()
-        self.table.insertRow(row)
-        for col, v in enumerate((p.iset, p.vin, p.iin, p.vout, p.iout, p.pin, p.pout, p.loss, p.eff)):
-            self.table.setItem(row, col, QtWidgets.QTableWidgetItem(f"{v:.5g}"))
+        self._plot_points()
+        self._append_row(p)
         self.table.scrollToBottom()
 
     def on_finished(self):
         self.run_btn.setEnabled(True)
+        if self.points:
+            try:
+                run = self.store.add(self.live_name, self.worker.outcome, self.meta, self.points)
+            except OSError as exc:
+                QtWidgets.QMessageBox.warning(self, "Run history", f"Could not save the run: {exc}")
+            else:
+                self.current_run = run
+                self.refresh_history(select_id=run.id)
+                self.run_name.clear()
+                self.statusBar().showMessage(
+                    f"{run.status.split(':')[0]}: {len(run.points)} points saved to history "
+                    f"as \"{run.name}\"")
         self._set_running(False)
 
     def save(self):
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self, "Save results", self.settings.value("last_csv", "efficiency.csv"), "CSV (*.csv)")
+            self, "Save results", self._suggest_path("last_csv", "csv"), "CSV (*.csv)")
         if not path:
             return
         try:
-            save_csv(path, self.points, self.meta)
+            save_csv(path, self.points, self._export_meta())
         except OSError as exc:
             QtWidgets.QMessageBox.critical(self, "Save failed", str(exc))
             return
@@ -326,7 +584,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def save_png(self):
         """Save the efficiency and power-loss plots together as one PNG image."""
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self, "Save plots", self.settings.value("last_png", "efficiency.png"), "PNG image (*.png)")
+            self, "Save plots", self._suggest_path("last_png", "png"), "PNG image (*.png)")
         if not path:
             return
         if not path.lower().endswith(".png"):
@@ -342,6 +600,7 @@ class MainWindow(QtWidgets.QMainWindow):
         spins = {"start": self.start, "stop": self.stop, "points": self.npoints,
                  "settle": self.settle,
                  "shunt_in": self.shunt_in, "shunt_out": self.shunt_out,
+                 "ch_temp": self.temp_ch,
                  **{f"ch_{n}": w for n, w in self.ch.items()}}
         combos = {"daq_addr": self.daq_addr, "eload_addr": self.eload_addr}
         indexed = {"spacing": self.spacing}
@@ -356,6 +615,7 @@ class MainWindow(QtWidgets.QMainWindow):
         for k, w in indexed.items():
             self.settings.setValue(k, w.currentIndex())
         self.settings.setValue("simulate", self.simulate.isChecked())
+        self.settings.setValue("temp_enabled", self.temp_enable.isChecked())
 
     def _load_settings(self):
         spins, combos, indexed = self._persisted()
@@ -371,6 +631,7 @@ class MainWindow(QtWidgets.QMainWindow):
             if s.contains(k):
                 w.setCurrentIndex(int(s.value(k)))
         self.simulate.setChecked(str(s.value("simulate", "false")).lower() == "true")
+        self.temp_enable.setChecked(str(s.value("temp_enabled", "false")).lower() == "true")
 
     def closeEvent(self, event):
         if self.worker and self.worker.isRunning():
@@ -383,6 +644,6 @@ class MainWindow(QtWidgets.QMainWindow):
 if __name__ == "__main__":
     app = QtWidgets.QApplication(sys.argv)
     win = MainWindow()
-    win.resize(1250, 780)
+    win.resize(1250, 880)
     win.show()
     sys.exit(app.exec())

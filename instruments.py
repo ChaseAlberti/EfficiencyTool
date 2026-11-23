@@ -3,7 +3,9 @@ Instrument drivers for the efficiency bench, controlled through pyvisa.
 
 Daq    Keysight 34970A / 34972A / DAQ970A / DAQ973A style data-acquisition unit.
        Scans voltage channels; currents are measured as the voltage across a
-       shunt resistor (channel scale = 1 / R_shunt).
+       shunt resistor (channel scale = 1 / R_shunt). A channel can also read a
+       thermocouple (e.g. K-type) in degrees C, using the module's internal
+       reference junction.
 Eload  SCPI electronic load in constant-current mode. The SCPI strings live in
        Eload.COMMANDS so they can be adapted to other brands (Chroma, BK, ...).
 
@@ -12,6 +14,7 @@ converter, so the GUI can be exercised without hardware.
 """
 from __future__ import annotations
 
+import math
 import random
 from dataclasses import dataclass
 
@@ -32,10 +35,13 @@ class DaqChannel:
              1.0 for a direct voltage sense, 1 / R_shunt (ohms) for a current shunt.
     range    DCV range: "AUTO" or a fixed value such as "0.1", "1", "10", "100".
              Use a fixed 0.1 V range on shunt channels for best resolution and speed.
+    tc_type  None for a voltage channel, or a thermocouple type ("K", "J", "T", ...)
+             to read temperature in degrees C instead (scale and range are ignored).
     """
     channel: int
     scale: float = 1.0
     range: str = "AUTO"
+    tc_type: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -60,8 +66,16 @@ class Daq:
     def _configure(self, nplc: float):
         for ch in self.channels.values():
             # CONF also redefines the scan list, so ROUT:SCAN is sent last.
-            self.inst.write(f"CONF:VOLT:DC {ch.range},DEF,(@{ch.channel})")
-            self.inst.write(f"VOLT:DC:NPLC {nplc},(@{ch.channel})")
+            c = f"(@{ch.channel})"
+            if ch.tc_type:
+                self.inst.write(f"CONF:TEMP TC,{ch.tc_type},{c}")
+                self.inst.write(f"UNIT:TEMP C,{c}")
+                self.inst.write(f"TEMP:TRAN:TC:RJUN:TYPE INT,{c}")
+                self.inst.write(f"TEMP:TRAN:TC:CHEC ON,{c}")   # open-thermocouple detection
+                self.inst.write(f"TEMP:NPLC {nplc},{c}")
+            else:
+                self.inst.write(f"CONF:VOLT:DC {ch.range},DEF,{c}")
+                self.inst.write(f"VOLT:DC:NPLC {nplc},{c}")
         # The DAQ returns scan readings in ascending channel order.
         self._order = sorted(self.channels, key=lambda n: self.channels[n].channel)
         scan = ",".join(str(self.channels[n].channel) for n in self._order)
@@ -80,9 +94,14 @@ class Daq:
             raise InstrumentError(f"DAQ returned {len(raw)} readings, expected {len(self._order)}")
         out = {}
         for name, value in zip(self._order, raw):
+            ch = self.channels[name]
             if abs(value) > OVERLOAD:
-                raise InstrumentError(f"DAQ channel {self.channels[name].channel} ({name}) overloaded")
-            out[name] = value * self.channels[name].scale
+                if ch.tc_type:
+                    # Open or unplugged thermocouple: record a gap, keep the sweep going.
+                    out[name] = math.nan
+                    continue
+                raise InstrumentError(f"DAQ channel {ch.channel} ({name}) overloaded")
+            out[name] = value if ch.tc_type else value * ch.scale
         return out
 
     def close(self):
@@ -165,10 +184,20 @@ class SimDaq:
         self.conv, self.channels = converter, channels
         self.idn = "SIMULATED,DAQ970A,0,0"
 
+    AMBIENT_C = 25.0
+    THETA_C_PER_W = 30.0   # DUT thermal resistance to ambient
+
     def read(self) -> dict[str, float]:
         vin, iin, vout, iout = self.conv.state()
         values = {"vin": vin, "iin": iin, "vout": vout, "iout": iout}
-        return {n: values[n] * (1 + random.gauss(0, 1e-4)) for n in self.channels}
+        out = {}
+        for n, ch in self.channels.items():
+            if ch.tc_type:
+                loss = vin * iin - vout * iout
+                out[n] = self.AMBIENT_C + self.THETA_C_PER_W * loss + random.gauss(0, 0.05)
+            else:
+                out[n] = values[n] * (1 + random.gauss(0, 1e-4))
+        return out
 
     def close(self):
         pass

@@ -4,11 +4,13 @@ Efficiency sweep engine (no GUI code).
 For every load setpoint: set the eload current, wait for the DUT to settle,
 average N DAQ scans, then compute Pin, Pout, loss and efficiency.
 Vin, Iin and Vout always come from the DAQ; Iout comes from a DAQ shunt
-channel or from the eload's own current readback.
+channel or from the eload's own current readback. If the DAQ also scans a
+"temp" channel (thermocouple), its reading is stored with each point.
 """
 from __future__ import annotations
 
 import csv
+import math
 import time
 from dataclasses import dataclass, asdict, fields
 from datetime import datetime
@@ -56,25 +58,34 @@ class Point:
     pin: float
     pout: float
     loss: float
-    eff: float  # %
+    eff: float               # %
+    temp: float = math.nan   # deg C; NaN when no thermocouple (or it was open)
 
 
 CSV_HEADERS = ["Iset (A)", "Vin (V)", "Iin (A)", "Vout (V)", "Iout (A)",
-               "Pin (W)", "Pout (W)", "Loss (W)", "Efficiency (%)"]
+               "Pin (W)", "Pout (W)", "Loss (W)", "Efficiency (%)", "Temp (°C)"]
+
+
+def has_temperature(points: list[Point]) -> bool:
+    return any(not math.isnan(p.temp) for p in points)
 
 
 def measure_point(daq, eload, iset: float, cfg: SweepConfig) -> Point:
     acc = {"vin": 0.0, "iin": 0.0, "vout": 0.0, "iout": 0.0}
+    temps = []
     for _ in range(cfg.averages):
         scan = daq.read()
         acc["vin"] += scan["vin"]
         acc["iin"] += scan["iin"]
         acc["vout"] += scan["vout"]
         acc["iout"] += scan["iout"] if cfg.iout_source == "daq" else eload.measure_current()
+        if "temp" in scan and not math.isnan(scan["temp"]):
+            temps.append(scan["temp"])
     vin, iin, vout, iout = (acc[k] / cfg.averages for k in ("vin", "iin", "vout", "iout"))
     pin, pout = vin * iin, vout * iout
     eff = 100.0 * pout / pin if pin > 0 else 0.0
-    return Point(iset, vin, iin, vout, iout, pin, pout, pin - pout, eff)
+    temp = sum(temps) / len(temps) if temps else math.nan
+    return Point(iset, vin, iin, vout, iout, pin, pout, pin - pout, eff, temp)
 
 
 def _sleep(seconds: float, should_abort: Callable[[], bool]):
@@ -112,13 +123,17 @@ def run_sweep(daq, eload, cfg: SweepConfig,
 
 
 def save_csv(path: str, points: list[Point], meta: dict[str, str] | None = None):
-    with open(path, "w", newline="") as f:
+    names = [fld.name for fld in fields(Point)]
+    headers = list(CSV_HEADERS)
+    if not has_temperature(points):
+        names, headers = names[:-1], headers[:-1]
+    # utf-8-sig so Excel shows the degree sign correctly.
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
         w.writerow(["# Efficiency measurement", datetime.now().isoformat(timespec="seconds")])
         for k, v in (meta or {}).items():
             w.writerow([f"# {k}", v])
-        w.writerow(CSV_HEADERS)
-        names = [fld.name for fld in fields(Point)]
+        w.writerow(headers)
         for p in points:
             d = asdict(p)
-            w.writerow([f"{d[n]:.6g}" for n in names])
+            w.writerow(["" if math.isnan(d[n]) else f"{d[n]:.6g}" for n in names])
